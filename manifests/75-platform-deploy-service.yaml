@@ -387,8 +387,9 @@ data:
         --arg github_repository "${GITHUB_REPOSITORY:-}" \
         --arg github_initial_workflow "${GITHUB_INITIAL_WORKFLOW:-}" \
         --arg github_release_version "${RELEASE_VERSION:-}" \
+        --arg github_shell_release_version "${SHELL_RELEASE_VERSION:-}" \
         --arg github_ref "${GITHUB_REF:-}" \
-        '{app_id:$app_id,operation_type:$operation_type,status:$status,error_message:$error_message,log_excerpt:$log_excerpt,terraform_run_id:$terraform_run_id,terraform_run_url:$terraform_run_url,result_json:{runner:"platform-app-deploy-runner",github_repository:$github_repository,github_initial_workflow:$github_initial_workflow,github_release_version:$github_release_version,github_ref:$github_ref,terraform_run_id:$terraform_run_id,terraform_run_url:$terraform_run_url}}')"
+        '{app_id:$app_id,operation_type:$operation_type,status:$status,error_message:$error_message,log_excerpt:$log_excerpt,terraform_run_id:$terraform_run_id,terraform_run_url:$terraform_run_url,result_json:{runner:"platform-app-deploy-runner",github_repository:$github_repository,github_initial_workflow:$github_initial_workflow,github_release_version:$github_release_version,github_shell_release_version:$github_shell_release_version,github_ref:$github_ref,terraform_run_id:$terraform_run_id,terraform_run_url:$terraform_run_url}}')"
       callback "/internal/operations/${OPERATION_ID}/finish" "${body}"
     }
 
@@ -635,6 +636,60 @@ data:
       APP_BUILD_VERSION="${safe_ref}-$(date -u +'%Y%m%d%H%M%S')-${op_suffix}"
     }
 
+    prepare_shell_release_metadata() {
+      cd "${SOURCE_DIR}"
+      metadata_script="scripts/generate-release-metadata.mjs"
+      if [ ! -f "${metadata_script}" ]; then
+        SHELL_RELEASE_METADATA_ENABLED="false"
+        export SHELL_RELEASE_METADATA_ENABLED
+        echo "[runner] Shell release metadata generator is not present; skipping shell release publication." | tee -a /tmp/platform-deploy.log
+        return 0
+      fi
+
+      echo "[runner] Fetching release tags and history for shell changelog generation." | tee -a /tmp/platform-deploy.log
+      basic_auth="$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')"
+      git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic_auth}" \
+        fetch --force --tags --unshallow origin >>/tmp/platform-deploy.log 2>&1 \
+        || git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic_auth}" \
+          fetch --force --tags origin >>/tmp/platform-deploy.log 2>&1 \
+        || fail "Failed to fetch release history for shell changelog generation."
+
+      SHELL_RELEASE_VERSION="${APP_BUILD_VERSION}"
+      SHELL_RELEASE_ENVIRONMENT="${SHELL_RELEASE_ENVIRONMENT:-production}"
+      SHELL_RELEASE_CONTEXT="/tmp/shell-release-context.json"
+      SHELL_RELEASE_PROMPT="/tmp/shell-release-prompt.txt"
+      SHELL_RELEASE_NOTES="/tmp/shell-release-notes.md"
+      SHELL_RELEASE_METADATA="${SOURCE_DIR}/public/release-metadata.json"
+      GITHUB_SERVER_URL="${GITHUB_SERVER_URL:-https://github.com}"
+      export APP_BUILD_VERSION APP_BUILD_COMMIT APP_BUILD_TIMESTAMP
+      export GITHUB_REPOSITORY GITHUB_SERVER_URL
+      export RELEASE_ENVIRONMENT="${SHELL_RELEASE_ENVIRONMENT}"
+      export SHELL_RELEASE_VERSION SHELL_RELEASE_ENVIRONMENT
+      export SHELL_RELEASE_CONTEXT SHELL_RELEASE_PROMPT SHELL_RELEASE_NOTES SHELL_RELEASE_METADATA
+
+      node "${metadata_script}" context \
+        --output "${SHELL_RELEASE_CONTEXT}" \
+        --prompt-output "${SHELL_RELEASE_PROMPT}" >>/tmp/platform-deploy.log 2>&1 \
+        || fail "Failed to prepare shell release metadata context."
+      node "${metadata_script}" build \
+        --context "${SHELL_RELEASE_CONTEXT}" \
+        --metadata-output "${SHELL_RELEASE_METADATA}" \
+        --notes-output "${SHELL_RELEASE_NOTES}" >>/tmp/platform-deploy.log 2>&1 \
+        || fail "Failed to build shell release metadata."
+
+      jq -e \
+        --arg version "${SHELL_RELEASE_VERSION}" \
+        --arg commit "${APP_BUILD_COMMIT}" \
+        --arg environment "${SHELL_RELEASE_ENVIRONMENT}" \
+        '.schemaVersion == 1 and .version == $version and .commit == $commit and .environment == $environment and (.summary | type == "string") and (.commits | type == "array")' \
+        "${SHELL_RELEASE_METADATA}" >/dev/null \
+        || fail "Generated shell release metadata failed validation."
+
+      SHELL_RELEASE_METADATA_ENABLED="true"
+      export SHELL_RELEASE_METADATA_ENABLED
+      echo "[runner] Prepared shell release metadata for ${SHELL_RELEASE_VERSION}." | tee -a /tmp/platform-deploy.log
+    }
+
     resolve_release_version() {
       year="$(date -u +'%Y')"
       month="$(date -u +'%m' | sed -E 's/^0//')"
@@ -679,6 +734,8 @@ data:
         OPENOBSERVE_SOURCEMAPS_ENABLED="false"
       fi
       export OPENOBSERVE_SOURCEMAPS_ENABLED
+
+      prepare_shell_release_metadata
 
       VERSION="${OPENOBSERVE_BROWSER_RUM_VERSION:-0.3.1}"
       DEST_DIR="public/openobserve"
@@ -984,6 +1041,71 @@ data:
       esac
     }
 
+    publish_shell_build_release() {
+      [ "${SHELL_RELEASE_METADATA_ENABLED:-false}" = "true" ] || return 0
+      [ -s "${SHELL_RELEASE_METADATA:-}" ] || fail "Shell release metadata is missing after a successful deployment."
+      [ -s "${SHELL_RELEASE_NOTES:-}" ] || fail "Shell release notes are missing after a successful deployment."
+
+      shell_release_tag="shell-build-${SHELL_RELEASE_VERSION}"
+      shell_release_name="Shell ${SHELL_RELEASE_VERSION}"
+      shell_release_prerelease="false"
+      if [ "${SHELL_RELEASE_ENVIRONMENT:-production}" = "preview" ]; then
+        shell_release_prerelease="true"
+      fi
+      shell_release_body="$(cat "${SHELL_RELEASE_NOTES}")"
+      shell_release_payload="$(jq -nc \
+        --arg tag_name "${shell_release_tag}" \
+        --arg target_commitish "${GITHUB_REF}" \
+        --arg name "${shell_release_name}" \
+        --arg body "${shell_release_body}" \
+        --argjson prerelease "${shell_release_prerelease}" \
+        '{tag_name:$tag_name,target_commitish:$target_commitish,name:$name,body:$body,draft:false,prerelease:$prerelease}')"
+
+      encoded_tag="$(urlencode "${shell_release_tag}")"
+      shell_release_code="$(github_api "GET" "/repos/${GITHUB_REPOSITORY}/releases/tags/${encoded_tag}" "" "/tmp/github-shell-release.json")"
+      case "${shell_release_code}" in
+        200)
+          shell_release_id="$(jq -r '.id // empty' /tmp/github-shell-release.json)"
+          [ -n "${shell_release_id}" ] || fail "Existing shell release did not include an id."
+          shell_release_code="$(github_api "PATCH" "/repos/${GITHUB_REPOSITORY}/releases/${shell_release_id}" "${shell_release_payload}" "/tmp/github-shell-release.json")"
+          expect_http_success "${shell_release_code}" "/tmp/github-shell-release.json" "Failed to update shell build release ${shell_release_tag}"
+          ;;
+        404)
+          shell_release_code="$(github_api "POST" "/repos/${GITHUB_REPOSITORY}/releases" "${shell_release_payload}" "/tmp/github-shell-release.json")"
+          expect_http_success "${shell_release_code}" "/tmp/github-shell-release.json" "Failed to create shell build release ${shell_release_tag}"
+          shell_release_id="$(jq -r '.id // empty' /tmp/github-shell-release.json)"
+          [ -n "${shell_release_id}" ] || fail "Created shell release did not include an id."
+          ;;
+        *)
+          expect_http_success "${shell_release_code}" "/tmp/github-shell-release.json" "Failed to read shell build release ${shell_release_tag}"
+          ;;
+      esac
+
+      shell_assets_code="$(github_api "GET" "/repos/${GITHUB_REPOSITORY}/releases/${shell_release_id}/assets?per_page=100" "" "/tmp/github-shell-release-assets.json")"
+      expect_http_success "${shell_assets_code}" "/tmp/github-shell-release-assets.json" "Failed to list shell release assets for ${shell_release_tag}"
+      existing_asset_id="$(jq -r '.[] | select(.name == "release-metadata.json") | .id' /tmp/github-shell-release-assets.json | head -n1)"
+      if [ -n "${existing_asset_id}" ]; then
+        delete_asset_code="$(github_api "DELETE" "/repos/${GITHUB_REPOSITORY}/releases/assets/${existing_asset_id}" "" "/tmp/github-shell-release-asset-delete.json")"
+        expect_http_success "${delete_asset_code}" "/tmp/github-shell-release-asset-delete.json" "Failed to replace shell release metadata asset for ${shell_release_tag}"
+      fi
+
+      shell_upload_url="$(jq -r '.upload_url // empty' /tmp/github-shell-release.json)"
+      shell_upload_url="${shell_upload_url%%\{*}"
+      [ -n "${shell_upload_url}" ] || fail "Shell release did not include an asset upload URL."
+      shell_upload_url="${shell_upload_url}?name=$(urlencode "release-metadata.json")"
+      shell_upload_code="$(curl -sS -o /tmp/github-shell-release-asset.json -w '%{http_code}' \
+        -X POST \
+        -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+        -H "Accept: application/vnd.github+json" \
+        -H "X-GitHub-Api-Version: 2022-11-28" \
+        -H "Content-Type: application/json" \
+        --data-binary "@${SHELL_RELEASE_METADATA}" \
+        "${shell_upload_url}" 2>>/tmp/platform-deploy.log || true)"
+      expect_http_success "${shell_upload_code}" "/tmp/github-shell-release-asset.json" "Failed to upload shell release metadata for ${shell_release_tag}"
+
+      echo "[runner] Published shell build release ${shell_release_tag}." | tee -a /tmp/platform-deploy.log
+    }
+
     disable_initial_workflow() {
       [ "${OPERATION_TYPE:-redeploy}" = "create" ] || return 0
       workflow="${GITHUB_INITIAL_WORKFLOW:-initial-deploy.yml}"
@@ -1027,6 +1149,7 @@ data:
         set_platform_run_ref "${production_run_id}" "${PRODUCTION_WORKSPACE}"
         tfe_poll_run "${production_run_id}" "${PRODUCTION_WORKSPACE}"
         create_github_release
+        publish_shell_build_release
         disable_initial_workflow
       fi
 

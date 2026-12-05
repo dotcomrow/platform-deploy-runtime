@@ -79,10 +79,21 @@ of falling back to email or SMS.
 Notification failures are logged but do not fail or block the deployment
 operation.
 
+For shell repositories that provide `scripts/generate-release-metadata.mjs`,
+the deploy runner fetches the existing `shell-build-*` tags, generates
+`public/release-metadata.json` before the OpenNext build, and publishes the
+corresponding GitHub shell-build release only after Terraform reports a
+successful apply. Update and redeploy operations therefore retain the exact
+release metadata used by the in-page shell update prompt. Repositories without
+the generator continue through the generic deployment path without shell
+release publication. The separate calendar-version GitHub release remains an
+initial-create boundary for a managed application.
+
 ## Validation
 
 ```sh
 cd platform-deploy-service
+npm test
 npm run build
 
 cd ../platform-deploy-flink-job
