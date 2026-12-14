@@ -1,3 +1,4 @@
+import { operationSequence, type DeploymentStrategy, type OperationType } from "./deployment-sequence.js";
 import express, { NextFunction, Request, Response } from "express";
 import helmet from "helmet";
 import morgan from "morgan";
@@ -91,12 +92,10 @@ const TERRAFORM_RUN_RETRY_ATTEMPTS = Math.max(1, Math.min(10, Number(env.TERRAFO
 const TERRAFORM_RUN_RETRY_DELAY_SECONDS = Math.max(1, Math.min(600, Number(env.TERRAFORM_RUN_RETRY_DELAY_SECONDS) || 60));
 
 type JsonRecord = Record<string, unknown>;
-type OperationType = "create" | "update" | "redeploy" | "delete" | "destroy";
 type OperationStatus = "queued" | "running" | "succeeded" | "failed" | "canceled";
 type OperationStepStatus = OperationStatus;
 type TerminalOperationStatus = "succeeded" | "failed" | "canceled";
 type DeploymentStatus = "not_deployed" | "queued" | "deploying" | "deployed" | "failed" | "destroying" | "destroyed";
-type DeploymentStrategy = "terraform_cloud" | "local_terraform";
 type GitHubSourceAuthMode = "token" | "github_app";
 const ACTIVE_OPERATION_STATUSES = new Set<OperationStatus>(["queued", "running"]);
 const queueOperationLocks = new Map<string, Promise<void>>();
@@ -1966,16 +1965,6 @@ function githubRepositoryVariables(app: PlatformApp): JsonRecord {
   return Object.fromEntries(Object.entries(variables).filter(([, value]) => asString(value) !== ""));
 }
 
-function operationSequence(operationType: OperationType): string {
-  if (operationType === "delete" || operationType === "destroy") {
-    return "destroy";
-  }
-  if (operationType === "update" || operationType === "redeploy") {
-    return "recreate";
-  }
-  return "create";
-}
-
 function appIdFromOperation(operation: PlatformOperation): string {
   return typeof operation.app_id === "string" ? operation.app_id : asString(operation.app_id?.id);
 }
@@ -1986,14 +1975,15 @@ function buildRunnerInput(
   operationId: string,
   notificationContext: JsonRecord = {}
 ): JsonRecord {
-  const sequence = operationSequence(operationType);
+  const strategy = deploymentStrategy(app);
+  const sequence = operationSequence(operationType, strategy);
   const repository = githubRepository(app);
   const organization = organizationFromApp(app);
   return {
     operation_id: operationId,
     operation_type: operationType,
     sequence,
-    deployment_strategy: deploymentStrategy(app),
+    deployment_strategy: strategy,
     app_id: app.id,
     content_app_id: contentAppId(app),
     organization_id: organization?.id || "",
@@ -2232,13 +2222,13 @@ async function queueOperationUnlocked(appId: string, operationType: OperationTyp
     message: `Queued ${operationType} for ${app.keycloak_realm}/${app.app_key}.`,
     result_json: {
       operation_type: operationType,
-      sequence: operationSequence(operationType),
+      sequence: input.sequence,
       deployment_strategy: executionProvider,
       ...(Object.keys(notificationContext).length ? { notification_context: notificationContext } : {})
     }
   });
 
-  const queuedStatus: DeploymentStatus = operationSequence(operationType) === "destroy" ? "destroying" : "queued";
+  const queuedStatus: DeploymentStatus = input.sequence === "destroy" ? "destroying" : "queued";
   await updateApp(app.id, {
     deployment_status: queuedStatus,
     last_error: null
@@ -2249,6 +2239,7 @@ async function queueOperationUnlocked(appId: string, operationType: OperationTyp
     const tokenExpiresAt = callbackTokenExpiresAt();
     await updateOperation(operation.id, {
       result_json: {
+        sequence: input.sequence,
         prepare_token_sha256: sha256(operationToken),
         prepare_token_expires_at: tokenExpiresAt,
         prepared_topic: env.PLATFORM_DEPLOY_PREPARED_TOPIC,
@@ -3044,6 +3035,7 @@ app.post("/internal/operations/:id/start", async (req, res, next) => {
     const body = unwrapActionBody(req.body);
     const appId = asString(body.app_id) || appIdFromOperation(operation);
     const operationType = operationTypeFromBody(body, operation.operation_type);
+    const sequence = asString(operation.result_json?.sequence, operationSequence(operationType));
     await updateOperation(req.params.id, {
       status: "running",
       started_at: new Date().toISOString()
@@ -3054,12 +3046,12 @@ app.post("/internal/operations/:id/start", async (req, res, next) => {
       message: "NiFi deployment orchestration started.",
       result_json: {
         operation_type: operationType,
-        sequence: operationSequence(operationType)
+        sequence
       }
     });
     if (appId) {
       await updateApp(appId, {
-        deployment_status: operationSequence(operationType) === "destroy" ? "destroying" : "deploying",
+        deployment_status: sequence === "destroy" ? "destroying" : "deploying",
         last_error: null
       });
     }
