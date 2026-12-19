@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { androidStoreRelease, isInternalPreviewStoreApp, resolveStoreGitHubApp } from "../src/android-store-release.ts";
+import { androidStoreRelease, isInternalPreviewStoreApp, resolveStoreGitHubApp, storeGitHubHeaders } from "../src/android-store-release.ts";
 
 const id = "89a734a4-68ba-480c-90d5-5321cc53da66";
 const listing = (workflow_runs) => ({ statusCode: 200, payload: { workflow_runs } });
+
+test("the store GitHub client sends the required User-Agent for both credential types", () => {
+  for (const credential of ["fixture-app-jwt", "fixture-installation-token"]) {
+    assert.deepEqual(storeGitHubHeaders(credential), {
+      authorization: `Bearer ${credential}`,
+      accept: "application/vnd.github+json",
+      "user-agent": "Suncoast-Platform-Deploy/1.0",
+      "x-github-api-version": "2026-03-10",
+    });
+  }
+});
 
 test("store releases require the exact Internal Preview app", () => {
   const app = { app_key: "internal", keycloak_realm: "internal", preview_hostname: "internal-preview.suncoast.systems" };
