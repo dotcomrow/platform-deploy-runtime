@@ -130,3 +130,21 @@ returns empty strings for the value fields.
 Set `PLATFORM_DEPLOY_NOTIFICATIONS_ENABLED=false` to disable deployment status
 notification requests. `PLATFORM_NOTIFICATION_SERVICE_URL` defaults to the
 in-cluster `platform-notification-service` endpoint.
+
+### Internal Preview Android releases
+
+The Apps store panel submits the protected `platform.app.android-release`
+operation through GraphQL. The deploy service accepts only the Internal
+Preview app record and dispatches the shared Google Play workflow on `prod`.
+Use Build to produce an unsigned artifact, Sign for the first Play Console
+upload, and Upload to submit updates to the Internal testing track. The
+response tracks the GitHub run and does not assert store availability.
+
+Configure the existing shell GitHub App's ID, installation ID, and PEM in
+`secret/data/platform-deploy-service/store-github-app-id`,
+`secret/data/platform-deploy-service/store-github-installation-id`, and
+`secret/data/platform-deploy-service/store-github-private-key`. Each entry has
+one field named `value`. Only the
+server reads it. Installation tokens are scoped to the shell repository and
+Actions write access. Store signing and publisher secrets remain on the
+approved release runner.
