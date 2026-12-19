@@ -15,6 +15,24 @@ function rejected(status: number, message: string): Error {
   return Object.assign(new Error(message), { status });
 }
 
+export function resolveStoreGitHubApp(
+  dedicated: Record<string, unknown>[], existing: Record<string, unknown>,
+): { appId: string; installationId: string; privateKey: string } {
+  const read = (value: unknown): string => typeof value === "string" ? value.trim() : "";
+  const hasDedicated = dedicated.some((entry) => Object.keys(entry).length);
+  const [appId, installationId, privateKey] = hasDedicated
+    ? dedicated.map((entry) => read(entry.value))
+    : [
+      read(existing.app_id) || read(existing.github_app_id) || read(existing["github-app-id"]),
+      read(existing.installation_id) || read(existing.github_app_installation_id) || read(existing["github-app-installation-id"]),
+      read(existing.private_key) || read(existing.github_app_private_key) || read(existing["github-app-private-key"]),
+    ];
+  if (!/^\d+$/.test(appId) || !/^\d+$/.test(installationId) || !privateKey) {
+    throw rejected(503, "Store workflow GitHub App access is not configured.");
+  }
+  return { appId, installationId, privateKey };
+}
+
 export function isInternalPreviewStoreApp(app: { app_key: string; keycloak_realm: string; preview_hostname?: string | null }): boolean {
   return app.keycloak_realm === "internal"
     && app.app_key === "internal"

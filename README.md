@@ -140,11 +140,12 @@ Use Build to produce an unsigned artifact, Sign for the first Play Console
 upload, and Upload to submit updates to the Internal testing track. The
 response tracks the GitHub run and does not assert store availability.
 
-Configure the existing shell GitHub App's ID, installation ID, and PEM in
-`secret/data/platform-deploy-service/store-github-app-id`,
-`secret/data/platform-deploy-service/store-github-installation-id`, and
-`secret/data/platform-deploy-service/store-github-private-key`. Each entry has
-one field named `value`. Only the
-server reads it. Installation tokens are scoped to the shell repository and
-Actions write access. Store signing and publisher secrets remain on the
-approved release runner.
+Store dispatch uses the deployment service's existing GitHub App configuration
+when the store-specific Vault entries are absent. The app installation must
+already have Actions write permission for the shell repository. To use a
+dedicated installation, set all three string values under
+`secret/data/platform-deploy-service/` in `store-github-app-id`,
+`store-github-installation-id`, and `store-github-private-key`. Each entry
+has one field named `value`. Only the server reads these credentials.
+Installation tokens are scoped to the shell repository and Actions write
+access. Store signing and publisher secrets remain on the approved release runner.
