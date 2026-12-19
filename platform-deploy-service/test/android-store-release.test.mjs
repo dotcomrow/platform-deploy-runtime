@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { androidStoreRelease, isInternalPreviewStoreApp } from "../src/android-store-release.ts";
+import { androidStoreRelease, isInternalPreviewStoreApp, resolveStoreGitHubApp } from "../src/android-store-release.ts";
 
 const id = "89a734a4-68ba-480c-90d5-5321cc53da66";
 const listing = (workflow_runs) => ({ statusCode: 200, payload: { workflow_runs } });
@@ -39,4 +39,17 @@ test("only lists preview runs with canonical GitHub run links", async () => {
     {id: 4, display_title: "Play internal/preview build", status: "completed", conclusion: "success", html_url: "https://example.com"},
   ]));
   assert.deepEqual(result.runs.map(run => run.url), ["https://github.com/dotcomrow/cloudflare-shell-template-app/actions/runs/4"]);
+});
+
+test("reuses the existing GitHub App when no dedicated values are set", () => {
+  const result = resolveStoreGitHubApp([{}, {}, {}], {
+    github_app_id: "100", github_app_installation_id: "200", github_app_private_key: "fixture"
+  });
+  assert.deepEqual(result, { appId: "100", installationId: "200", privateKey: "fixture" });
+});
+
+test("an incomplete dedicated GitHub App does not fall back", () => {
+  assert.throws(() => resolveStoreGitHubApp([{ value: "900" }, {}, {}], {
+    app_id: "100", installation_id: "200", private_key: "fixture"
+  }), /not configured/);
 });

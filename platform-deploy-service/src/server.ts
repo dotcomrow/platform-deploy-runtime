@@ -4,7 +4,7 @@ import helmet from "helmet";
 import morgan from "morgan";
 import rateLimit from "express-rate-limit";
 import { createHash, randomBytes, randomUUID, sign, timingSafeEqual } from "node:crypto";
-import { androidStoreRelease, isInternalPreviewStoreApp } from "./android-store-release.js";
+import { androidStoreRelease, isInternalPreviewStoreApp, resolveStoreGitHubApp } from "./android-store-release.js";
 import { readFile } from "node:fs/promises";
 import { Agent, Dispatcher, request as undiciRequest, setGlobalDispatcher } from "undici";
 import { z } from "zod";
@@ -2900,14 +2900,15 @@ app.get("/openapi.json", (_req, res) => {
 });
 
 async function storeWorkflowToken(): Promise<string> {
-  const [appId, installationId, privateKey] = await Promise.all([
-    vaultValue("secret/data/platform-deploy-service/store-github-app-id", "value"),
-    vaultValue("secret/data/platform-deploy-service/store-github-installation-id", "value"),
-    vaultValue("secret/data/platform-deploy-service/store-github-private-key", "value"),
+  const dedicated = await Promise.all([
+    vaultKv2Data("secret/data/platform-deploy-service/store-github-app-id"),
+    vaultKv2Data("secret/data/platform-deploy-service/store-github-installation-id"),
+    vaultKv2Data("secret/data/platform-deploy-service/store-github-private-key"),
   ]);
-  if (!/^\d+$/.test(appId) || !/^\d+$/.test(installationId) || !privateKey) {
-    throw Object.assign(new Error("Store workflow GitHub access is not configured."), { status: 503 });
-  }
+  const existing = dedicated.some((entry) => Object.keys(entry).length)
+    ? {}
+    : await vaultKv2Data("secret/data/platform-deploy-service/github");
+  const { appId, installationId, privateKey } = resolveStoreGitHubApp(dedicated, existing);
   const iat = Math.floor(Date.now() / 1000) - 30;
   const encode = (value: JsonRecord) => Buffer.from(JSON.stringify(value)).toString("base64url");
   const jwt = `${encode({ alg: "RS256", typ: "JWT" })}.${encode({ iat, exp: iat + 300, iss: appId })}`;
