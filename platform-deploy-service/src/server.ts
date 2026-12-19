@@ -4,7 +4,7 @@ import helmet from "helmet";
 import morgan from "morgan";
 import rateLimit from "express-rate-limit";
 import { createHash, randomBytes, randomUUID, sign, timingSafeEqual } from "node:crypto";
-import { androidStoreRelease, isInternalPreviewStoreApp, resolveStoreGitHubApp } from "./android-store-release.js";
+import { androidStoreRelease, isInternalPreviewStoreApp, resolveStoreGitHubApp, storeGitHubHeaders } from "./android-store-release.js";
 import { readFile } from "node:fs/promises";
 import { Agent, Dispatcher, request as undiciRequest, setGlobalDispatcher } from "undici";
 import { z } from "zod";
@@ -2916,7 +2916,7 @@ async function storeWorkflowToken(): Promise<string> {
     `${GITHUB_API_BASE}/app/installations/${installationId}/access_tokens`,
     {
       method: "POST",
-      headers: { authorization: `Bearer ${jwt}.${sign("RSA-SHA256", Buffer.from(jwt), privateKey).toString("base64url")}` },
+      headers: storeGitHubHeaders(`${jwt}.${sign("RSA-SHA256", Buffer.from(jwt), privateKey).toString("base64url")}`),
       body: { repositories: ["cloudflare-shell-template-app"], permissions: { actions: "write" } }
     }
   );
@@ -2940,7 +2940,7 @@ app.post("/internal/apps/:id/android-release", async (req, res, next) => {
         `${GITHUB_API_BASE}${path}`,
         {
           ...(body === undefined ? {} : { method: "POST", body }),
-          headers: { authorization: `Bearer ${token}`, "x-github-api-version": "2026-03-10" }
+          headers: storeGitHubHeaders(token)
         }
       ));
     });

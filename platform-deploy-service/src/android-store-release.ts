@@ -3,6 +3,15 @@ const workflow = "google-play-release.yml";
 const prefix = "Play internal/preview ";
 const requestIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
+export function storeGitHubHeaders(token: string): Record<string, string> {
+  return {
+    authorization: `Bearer ${token}`,
+    accept: "application/vnd.github+json",
+    "user-agent": "Suncoast-Platform-Deploy/1.0",
+    "x-github-api-version": "2026-03-10",
+  };
+}
+
 type GitHubResponse = { statusCode: number; payload: unknown };
 type GitHubRequest = (path: string, body?: unknown) => Promise<GitHubResponse>;
 type StoreRun = { id: number; mode: string; status: string; conclusion: string | null; url: string; created_at?: string };
