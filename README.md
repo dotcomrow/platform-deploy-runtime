@@ -131,14 +131,18 @@ Set `PLATFORM_DEPLOY_NOTIFICATIONS_ENABLED=false` to disable deployment status
 notification requests. `PLATFORM_NOTIFICATION_SERVICE_URL` defaults to the
 in-cluster `platform-notification-service` endpoint.
 
-### Internal Preview Android releases
+### Internal Preview store releases
 
 The Apps store panel submits the protected `platform.app.android-release`
 operation through GraphQL. The deploy service accepts only the Internal
-Preview app record and dispatches the shared Google Play workflow on `prod`.
-Use Build to produce an unsigned artifact, Sign for the first Play Console
-upload, and Upload to submit updates to the Internal testing track. The
-response tracks the GitHub run and does not assert store availability.
+Preview app record and dispatches the allowlisted store workflows on `prod`.
+Google Play supports builds, signing, and Internal testing uploads. The iOS
+workflow supports builds, signing, and TestFlight uploads. The macOS and
+Windows controls request packages for apps with reviewed targets.
+
+At dispatch the service reads `config_json.nativeStore.capabilities.preview`
+from the Directus app record. It passes only the supported capability flags
+and their app and environment to the build. The response tracks the GitHub run.
 
 Store dispatch uses the deployment service's existing GitHub App configuration
 when the store-specific Vault entries are absent. The app installation must

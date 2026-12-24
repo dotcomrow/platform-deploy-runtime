@@ -4,7 +4,7 @@ import helmet from "helmet";
 import morgan from "morgan";
 import rateLimit from "express-rate-limit";
 import { createHash, randomBytes, randomUUID, sign, timingSafeEqual } from "node:crypto";
-import { androidStoreRelease, isInternalPreviewStoreApp, resolveStoreGitHubApp, storeGitHubHeaders } from "./android-store-release.js";
+import { storeRelease, isInternalPreviewStoreApp, resolveStoreGitHubApp, storeGitHubHeaders } from "./android-store-release.js";
 import { readFile } from "node:fs/promises";
 import { Agent, Dispatcher, request as undiciRequest, setGlobalDispatcher } from "undici";
 import { z } from "zod";
@@ -2932,17 +2932,17 @@ app.post("/internal/apps/:id/android-release", async (req, res, next) => {
     await enforceInternalAuth(req);
     const app = await getApp(req.params.id);
     if (!isInternalPreviewStoreApp(app)) {
-      throw Object.assign(new Error("Android store releases are available for Internal Preview."), { status: 404 });
+      throw Object.assign(new Error("Store releases are available for Internal Preview."), { status: 404 });
     }
     const result = await withAppQueueLock(`android-release:${app.id}`, async () => {
       const token = await storeWorkflowToken();
-      return androidStoreRelease(unwrapActionBody(req.body), (path, body) => httpJson(
+      return storeRelease(unwrapActionBody(req.body), (path, body) => httpJson(
         `${GITHUB_API_BASE}${path}`,
         {
           ...(body === undefined ? {} : { method: "POST", body }),
           headers: storeGitHubHeaders(token)
         }
-      ));
+      ), app.config_json);
     });
     res.status(200).json(result);
   } catch (error) {
