@@ -153,3 +153,9 @@ dedicated installation, set all three string values under
 has one field named `value`. Only the server reads these credentials.
 Installation tokens are scoped to the shell repository and Actions write
 access. Store signing and publisher secrets remain on the approved release runner.
+
+## License
+
+Original work in this repository is licensed under the
+[GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
+Third-party materials and files with separate license notices retain their own terms.

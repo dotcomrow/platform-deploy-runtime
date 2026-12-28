@@ -1,6 +1,7 @@
 {
   "name": "platform-deploy-service",
   "version": "1.0.0",
+  "license": "AGPL-3.0-only",
   "description": "Internal platform app deployment control plane for Directus-managed shell applications",
   "type": "module",
   "scripts": {
