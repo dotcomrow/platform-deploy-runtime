@@ -51,6 +51,19 @@ test('Production batch sends an opted-in Android upload to the public track', as
   assert.equal(calls.get('windows-store-package.yml').inputs.release_channel, 'production');
 });
 
+test('external iOS test builds use the reviewed shared TestFlight workflow', async () => {
+  const externalApp = { ...app, app_key: 'research', keycloak_realm: 'external' };
+  const productionProfile = { ...profile('production'), app: 'research', android: undefined, windows: undefined };
+  const result = await nativeRelease({ mode: 'batch', channel: 'production', request_id }, externalApp,
+    async () => productionProfile, async (path, body) => {
+      if (!body) return { statusCode: 200, payload: { workflow_runs: [] } };
+      assert.match(path, /apple-store-release[.]yml/);
+      assert.equal(body.inputs.mode, 'upload-testflight');
+      return { statusCode: 200, payload: { workflow_run_id: 3 } };
+    }, {});
+  assert.equal(result.batch[0].run.mode, 'testflight');
+});
+
 test('native release denies unreviewed hosts and production batch on Preview', async () => {
   const never = () => assert.fail('Unexpected GitHub request');
   const wrongHost = { ...profile('preview'), flutter: { app_host: app.production_hostname } };

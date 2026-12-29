@@ -58,12 +58,18 @@ function plan(app: App, channel: Channel, store: Store, profile: Record<string, 
   if (store === "windows") {
     return [{ mode: "build", workflow: "windows-store-package.yml", title: `Windows ${label} build`, inputs }];
   }
-  const shared = (mode: Mode): Target => ({
-    mode, workflow: "apple-store-release.yml", title: `Apple ${store} ${label} ${mode}`,
-    inputs: { ...inputs, platform: store, mode },
+  const shared = (mode: Mode, workflowMode: string = mode): Target => ({
+    mode, workflow: "apple-store-release.yml", title: `Apple ${store} ${label} ${workflowMode}`,
+    inputs: { ...inputs, platform: store, mode: workflowMode },
   });
-  if (store !== "ios" || app.keycloak_realm !== "internal" || app.app_key !== "internal") {
-    return [shared("build"), shared("upload")];
+  if (store !== "ios") return [shared("build"), shared("upload")];
+  if (app.keycloak_realm !== "internal" || app.app_key !== "internal") {
+    return [
+      shared("build"),
+      ...(channel === "preview"
+        ? [shared("upload", "upload-testflight")]
+        : [shared("upload"), shared("testflight", "upload-testflight")]),
+    ];
   }
   const workflow = channel === "preview" ? "apple-vault-access.yml" : "apple-production-vault-access.yml";
   const internal = (mode: Mode, workflowMode: string): Target => ({
