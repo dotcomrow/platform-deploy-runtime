@@ -131,6 +131,10 @@ spec:
                 capabilities = ["read"]
               }
 
+              path "secret/data/directus/platform-mfe-release" {
+                capabilities = ["read"]
+              }
+
               path "secret/data/directus/gravitee/clients/internal/graphql-api" {
                 capabilities = ["read"]
               }
@@ -1397,6 +1401,13 @@ spec:
               value: "60"
             - name: STALE_OPERATION_TIMEOUT_SECONDS
               value: "9000"
+            - name: MFE_RELEASE_SOURCES
+              value: >-
+                {"mfe-internal-operations":{"repository":"dotcomrow/internal-application-mfe","registry_target_input":true},
+                "mfe-research-intelligence":{"repository":"dotcomrow/research-app-mfe","registry_target_input":true},
+                "mfe-participate":{"repository":"dotcomrow/participate-app-mfe"}}
+            - name: NATIVE_RELEASE_SOURCE_REPOSITORIES
+              value: '{"internal/internal":"dotcomrow/internal-application-mfe"}'
             - name: GITHUB_API_BASE
               value: "https://api.github.com"
             - name: DEFAULT_INITIAL_DEPLOY_WORKFLOW

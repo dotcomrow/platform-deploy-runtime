@@ -5,6 +5,9 @@ import morgan from "morgan";
 import rateLimit from "express-rate-limit";
 import { createHash, randomBytes, randomUUID, sign, timingSafeEqual } from "node:crypto";
 import { storeRelease, isInternalPreviewStoreApp, resolveStoreGitHubApp, storeGitHubHeaders } from "./android-store-release.js";
+import { nativeRelease } from "./native-release.js";
+import { mfeRelease, planCmsRelease, readMfeSource, type CmsReleaseRow } from "./mfe-release.js";
+import { SHELL_REPOSITORY, type GitHubClient } from "./release-workflows.js";
 import { readFile } from "node:fs/promises";
 import { Agent, Dispatcher, request as undiciRequest, setGlobalDispatcher } from "undici";
 import { z } from "zod";
@@ -43,6 +46,10 @@ const envSchema = z.object({
   STALE_OPERATION_RECONCILE_INTERVAL_SECONDS: z.string().default("60"),
   STALE_OPERATION_TIMEOUT_SECONDS: z.string().default("9000"),
   GITHUB_API_BASE: z.string().default("https://api.github.com"),
+  NATIVE_RELEASE_SOURCE_REPOSITORIES: z.string().default("{}"),
+  MFE_RELEASE_DIRECTUS_TOKEN_PATH: z.string().default("secret/data/directus/platform-mfe-release"),
+  MFE_RELEASE_SOURCES: z.string().default("{}"),
+  MFE_RELEASE_REGISTRY_ORIGIN: z.string().default("https://cloudflare-mfe-module-registry-service.suncoast.systems"),
   TFE_API_BASE: z.string().default("https://app.terraform.io/api/v2"),
   DEFAULT_INITIAL_DEPLOY_WORKFLOW: z.string().default("initial-deploy.yml"),
   DEFAULT_GITHUB_PRODUCTION_REF: z.string().default("prod"),
@@ -603,8 +610,8 @@ function directusPath(path: string, method: Dispatcher.HttpMethod): string {
   return `${path}${path.includes("?") ? "&" : "?"}_cb=${encodeURIComponent(randomUUID())}`;
 }
 
-async function directusJson<T>(path: string, init: { method?: Dispatcher.HttpMethod; body?: unknown; timeoutMs?: number } = {}): Promise<T> {
-  const token = await directusToken();
+async function directusJson<T>(path: string, init: { method?: Dispatcher.HttpMethod; body?: unknown; timeoutMs?: number; token?: string } = {}): Promise<T> {
+  const token = init.token ?? await directusToken();
   const method = init.method ?? "GET";
   const requestPath = directusPath(path, method);
   const result = await httpJson<unknown>(`${DIRECTUS_BASE_URL}${requestPath}`, {
@@ -2899,7 +2906,7 @@ app.get("/openapi.json", (_req, res) => {
   res.status(200).json(openApiSpec);
 });
 
-async function storeWorkflowToken(): Promise<string> {
+async function storeWorkflowToken(repository = SHELL_REPOSITORY): Promise<string> {
   const dedicated = await Promise.all([
     vaultKv2Data("secret/data/platform-deploy-service/store-github-app-id"),
     vaultKv2Data("secret/data/platform-deploy-service/store-github-installation-id"),
@@ -2917,15 +2924,122 @@ async function storeWorkflowToken(): Promise<string> {
     {
       method: "POST",
       headers: storeGitHubHeaders(`${jwt}.${sign("RSA-SHA256", Buffer.from(jwt), privateKey).toString("base64url")}`),
-      body: { repositories: ["cloudflare-shell-template-app"], permissions: { actions: "write" } }
+      body: { repositories: [repository.split("/")[1]], permissions: { actions: "write" } }
     }
   );
   const token = asString(tokenResponse.payload?.token);
   if (tokenResponse.statusCode !== 201 || !token) {
-    throw Object.assign(new Error("GitHub did not grant access to the store workflow."), { status: 502 });
+    throw Object.assign(new Error("The release GitHub App needs Actions access to this repository."), { status: 502 });
   }
   return token;
 }
+
+function workflowGitHub(repository: string): GitHubClient {
+  let token: Promise<string> | undefined;
+  return async (path, body) => httpJson(
+    `${GITHUB_API_BASE}${path}`, {
+      ...(body === undefined ? {} : { method: "POST", body }),
+      headers: storeGitHubHeaders(await (token ??= storeWorkflowToken(repository))),
+    }
+  );
+}
+
+async function mfeCmsRows<T extends { id: string }>(collection: string, fields: string, filter: JsonRecord, token: string): Promise<T[]> {
+  const rows: T[] = [];
+  let lastId: string | undefined;
+  while (true) {
+    const range = lastId ? { _and: [filter, { id: { _gt: lastId } }] } : filter;
+    const query = queryString({ fields, filter: JSON.stringify(range), sort: "id", limit: 100 });
+    const response = await directusJson<{ data: T[] }>(`/items/${collection}${query}`, { token });
+    const items = response.data;
+    if (!Array.isArray(items)) throw Object.assign(new Error("Could not read the CMS bindings."), { status: 502 });
+    if (!items.length) return rows;
+    const next = items.at(-1)?.id;
+    if (typeof next !== "string" || (lastId && next <= lastId)) {
+      throw Object.assign(new Error("Could not paginate the CMS bindings."), { status: 502 });
+    }
+    rows.push(...items);
+    lastId = next;
+  }
+}
+
+async function enforceReleaseWorker(req: Request): Promise<void> {
+  const token = await internalToken();
+  if (!token || !safeEqual(asString(req.header("authorization")), `Bearer ${token}`)) {
+    throw Object.assign(new Error("Unauthorized"), { status: 401 });
+  }
+}
+
+app.post("/internal/mfe-release", async (req, res, next) => {
+  try {
+    await enforceReleaseWorker(req);
+    const input = unwrapActionBody(req.body);
+    const module = asString(input.module_key);
+    const source = readMfeSource(module, JSON.parse(env.MFE_RELEASE_SOURCES));
+    if (!source) {
+      if (input.mode === "list") return void res.status(200).json({ managed: false });
+      throw Object.assign(new Error("This MFE has no approved Publish workflow."), { status: 404 });
+    }
+    const registry = new URL(env.MFE_RELEASE_REGISTRY_ORIGIN);
+    const result = await withAppQueueLock(`mfe-release:${module}`, () => mfeRelease(
+      input, source, registry, {
+        github: workflowGitHub(source.repository),
+        async readRegistry(key, version, channel) {
+          const response = await httpJson(`${registry.origin}/api/modules/${key}/${version}?channel=${channel}`, {
+            timeoutMs: 10_000, headers: { "user-agent": "Suncoast-Platform-Deploy/1.0", accept: "application/json", "cache-control": "no-cache" },
+          });
+          if (response.statusCode === 404) return null;
+          if (response.statusCode !== 200) throw Object.assign(new Error("The production MFE registry is unavailable."), { status: 502 });
+          return response.payload;
+        },
+        async activate(releases) {
+          const token = await vaultValue(env.MFE_RELEASE_DIRECTUS_TOKEN_PATH, "token");
+          if (!token) throw Object.assign(new Error("The MFE rollout CMS identity is not configured."), { status: 503 });
+          const blocks = await mfeCmsRows<CmsReleaseRow>(
+            "cms_block_module", "id,release_channel,status,module_key,props_json",
+            {
+              module_key: { _eq: "mfe-generic-remote" },
+              release_channel: { _in: releases.map(release => release.channel) },
+              status: { _neq: "archived" },
+            },
+            token,
+          );
+          const bindings = releases.map(release => ({
+            channel: release.channel,
+            plan: planCmsRelease(module, release, registry, blocks),
+          }));
+          const changes = bindings.flatMap(({ plan }) => plan.filter(row => row.changed)
+            .map(({ id, props_json }) => ({ id, props_json })));
+          if (changes.length) {
+            await directusJson("/items/cms_block_module?fields=id", { method: "PATCH", body: changes, token });
+          }
+          return { channels: bindings.map(({ channel, plan }) => ({ channel, bindings: plan.length })), changed: changes.length };
+        },
+      },
+    ));
+    res.status(200).json({ managed: true, ...result });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/internal/apps/:id/native-release", async (req, res, next) => {
+  try {
+    await enforceReleaseWorker(req);
+    const app = await getApp(req.params.id);
+    const result = await withAppQueueLock(`android-release:${app.id}`, () => nativeRelease(
+      unwrapActionBody(req.body), app, async (path) => {
+        const response = await httpJson(`https://raw.githubusercontent.com/${path}`, { timeoutMs: 8_000 });
+        if (response.statusCode === 404) return null;
+        if (response.statusCode !== 200) throw Object.assign(new Error("Could not verify the reviewed store profile."), { status: 502 });
+        return response.payload;
+      }, workflowGitHub(SHELL_REPOSITORY), JSON.parse(env.NATIVE_RELEASE_SOURCE_REPOSITORIES || "{}"),
+    ));
+    res.status(200).json(result);
+  } catch (error) {
+    next(error);
+  }
+});
 
 app.post("/internal/apps/:id/android-release", async (req, res, next) => {
   try {
