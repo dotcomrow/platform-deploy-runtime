@@ -109,6 +109,26 @@ export type CmsReleaseRow = {
   props_json: unknown;
 };
 
+export async function readCmsReleaseRows(
+  readPage: (offset: number, limit: number) => Promise<unknown>,
+): Promise<CmsReleaseRow[]> {
+  const rows: CmsReleaseRow[] = [];
+  const limit = 100;
+  while (true) {
+    // Directus supports offsets for UUID-sorted results, while range filters on UUIDs are unavailable.
+    const page = await readPage(rows.length, limit);
+    if (!Array.isArray(page)) {
+      throw releaseError(502, "Could not read the CMS bindings.");
+    }
+    if (!page.length) return rows;
+    const first = page[0]?.id;
+    if (typeof first !== "string" || (rows.length && first <= rows.at(-1)!.id)) {
+      throw releaseError(502, "Could not paginate the CMS bindings.");
+    }
+    rows.push(...page);
+  }
+}
+
 export function planCmsRelease(
   module: string, release: RegistryRelease, registry: URL, blocks: CmsReleaseRow[],
 ) {

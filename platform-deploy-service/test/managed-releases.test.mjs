@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { nativeRelease } from '../dist/native-release.js';
-import { mfeRelease, planCmsRelease, readMfeSource } from '../dist/mfe-release.js';
+import { mfeRelease, planCmsRelease, readCmsReleaseRows, readMfeSource } from '../dist/mfe-release.js';
 
 const request_id = '9f778b0e-1219-4ab7-8c7e-a1f0bbdd7e48';
 const app = {
@@ -130,4 +130,24 @@ test('CMS rollout plans every matching reference in the selected release channel
     registryKey: module, version, manifestUrl: manifest_url, registryUrl: registry.origin,
     channel: 'preview', pageOption: 'preserve',
   });
+});
+
+
+test('MFE CMS references paginate by offset over UUID-sorted pages', async () => {
+  const rows = [{
+    id: '00000000-0000-4000-8000-000000000001',
+    status: 'published',
+  }, {
+    id: '00000000-0000-4000-8000-000000000002',
+    status: 'draft',
+  }];
+  const offsets = [];
+  const result = await readCmsReleaseRows(async (offset, limit) => {
+    offsets.push(offset);
+    assert.equal(limit, 100);
+    return rows.slice(offset, offset + 1);
+  });
+  assert.deepEqual(offsets, [0, 1, 2]);
+  assert.deepEqual(result, rows);
+  await assert.rejects(readCmsReleaseRows(async () => rows), { status: 502 });
 });
