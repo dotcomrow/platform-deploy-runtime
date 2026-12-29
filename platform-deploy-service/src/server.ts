@@ -6,7 +6,7 @@ import rateLimit from "express-rate-limit";
 import { createHash, randomBytes, randomUUID, sign, timingSafeEqual } from "node:crypto";
 import { storeRelease, isInternalPreviewStoreApp, resolveStoreGitHubApp, storeGitHubHeaders } from "./android-store-release.js";
 import { nativeRelease } from "./native-release.js";
-import { mfeRelease, planCmsRelease, readMfeSource, type CmsReleaseRow } from "./mfe-release.js";
+import { mfeRelease, planCmsRelease, readCmsReleaseRows, readMfeSource } from "./mfe-release.js";
 import { SHELL_REPOSITORY, type GitHubClient } from "./release-workflows.js";
 import { readFile } from "node:fs/promises";
 import { Agent, Dispatcher, request as undiciRequest, setGlobalDispatcher } from "undici";
@@ -2944,25 +2944,6 @@ function workflowGitHub(repository: string): GitHubClient {
   );
 }
 
-async function mfeCmsRows<T extends { id: string }>(collection: string, fields: string, filter: JsonRecord, token: string): Promise<T[]> {
-  const rows: T[] = [];
-  let lastId: string | undefined;
-  while (true) {
-    const range = lastId ? { _and: [filter, { id: { _gt: lastId } }] } : filter;
-    const query = queryString({ fields, filter: JSON.stringify(range), sort: "id", limit: 100 });
-    const response = await directusJson<{ data: T[] }>(`/items/${collection}${query}`, { token });
-    const items = response.data;
-    if (!Array.isArray(items)) throw Object.assign(new Error("Could not read the CMS bindings."), { status: 502 });
-    if (!items.length) return rows;
-    const next = items.at(-1)?.id;
-    if (typeof next !== "string" || (lastId && next <= lastId)) {
-      throw Object.assign(new Error("Could not paginate the CMS bindings."), { status: 502 });
-    }
-    rows.push(...items);
-    lastId = next;
-  }
-}
-
 async function enforceReleaseWorker(req: Request): Promise<void> {
   const token = await internalToken();
   if (!token || !safeEqual(asString(req.header("authorization")), `Bearer ${token}`)) {
@@ -2995,15 +2976,18 @@ app.post("/internal/mfe-release", async (req, res, next) => {
         async activate(releases) {
           const token = await vaultValue(env.MFE_RELEASE_DIRECTUS_TOKEN_PATH, "token");
           if (!token) throw Object.assign(new Error("The MFE rollout CMS identity is not configured."), { status: 503 });
-          const blocks = await mfeCmsRows<CmsReleaseRow>(
-            "cms_block_module", "id,release_channel,status,module_key,props_json",
-            {
-              module_key: { _eq: "mfe-generic-remote" },
-              release_channel: { _in: releases.map(release => release.channel) },
-              status: { _neq: "archived" },
-            },
-            token,
-          );
+          const filter = JSON.stringify({
+            module_key: { _eq: "mfe-generic-remote" },
+            release_channel: { _in: releases.map(release => release.channel) },
+            status: { _neq: "archived" },
+          });
+          const blocks = await readCmsReleaseRows(async (offset, limit) => {
+            const query = queryString({
+              fields: "id,release_channel,status,module_key,props_json", filter, sort: "id", offset, limit,
+            });
+            const response = await directusJson<{ data: unknown }>(`/items/cms_block_module${query}`, { token });
+            return response.data;
+          });
           const bindings = releases.map(release => ({
             channel: release.channel,
             plan: planCmsRelease(module, release, registry, blocks),
