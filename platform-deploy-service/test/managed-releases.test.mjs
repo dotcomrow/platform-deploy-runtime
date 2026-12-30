@@ -78,6 +78,36 @@ test('native release denies unreviewed hosts and production batch on Preview', a
   );
 });
 
+test('managed iOS dispatch follows the saved hostname for each app and channel after a rename', async () => {
+  const savedApp = {
+    app_key: 'different-app', keycloak_realm: 'external',
+    preview_hostname: 'renamed-preview.example.test', production_hostname: 'renamed.example.test',
+  };
+  const read = async path => {
+    const channel = path.endsWith('production.json') ? 'production' : 'preview';
+    return { app: savedApp.app_key, release_channel: channel, ios: { app_host_source: 'directus' } };
+  };
+  const sent = [];
+  const github = async (path, body) => {
+    if (!body) return { statusCode: 200, payload: { workflow_runs: [] } };
+    assert.match(path, /apple-store-release[.]yml/);
+    sent.push(JSON.parse(body.inputs.app_context));
+    return { statusCode: 200, payload: { workflow_run_id: sent.length } };
+  };
+  for (const channel of ['preview', 'production']) {
+    await nativeRelease({ mode: 'build', channel, store: 'ios', request_id }, savedApp, read, github, {});
+  }
+  assert.deepEqual(sent, [
+    { version: 1, app: savedApp.app_key, channel: 'preview', host: savedApp.preview_hostname },
+    { version: 1, app: savedApp.app_key, channel: 'production', host: savedApp.production_hostname },
+  ]);
+  for (const preview_hostname of [null, 'https://preview.example.test', 'preview.example.test\n']) {
+    const result = await nativeRelease({ mode: 'list', channel: 'preview' }, { ...savedApp, preview_hostname }, read,
+      () => assert.fail('Invalid Preview configuration must not dispatch'), {});
+    assert.deepEqual(result.options, []);
+  }
+});
+
 const module = 'mfe-example';
 const sha = '123456789abc' + '2'.repeat(28);
 const version = 'sha-123456789abc';
