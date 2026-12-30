@@ -41,7 +41,7 @@ async function readProfile(app: App, channel: Channel, read: ProfileReader, sour
 }
 
 function plan(app: App, channel: Channel, store: Store, profile: Record<string, unknown>): Target[] {
-  const inputs = { app: app.app_key, release_channel: channel };
+  const inputs: Record<string, string> = { app: app.app_key, release_channel: channel };
   const label = `${app.app_key}/${channel}`;
   if (store === "android") {
     const targets: Target[] = (["build", "sign", "upload"] as const).map(mode => ({
@@ -58,12 +58,16 @@ function plan(app: App, channel: Channel, store: Store, profile: Record<string, 
   if (store === "windows") {
     return [{ mode: "build", workflow: "windows-store-package.yml", title: `Windows ${label} build`, inputs }];
   }
+  const hasDirectusHost = usesDirectusHost(profile, store);
+  if (hasDirectusHost) {
+    inputs.app_context = JSON.stringify({ version: 1, app: app.app_key, channel, host: registeredHostname(app, channel) });
+  }
   const shared = (mode: Mode, workflowMode: string = mode): Target => ({
     mode, workflow: "apple-store-release.yml", title: `Apple ${store} ${label} ${workflowMode}`,
     inputs: { ...inputs, platform: store, mode: workflowMode },
   });
   if (store !== "ios") return [shared("build"), shared("upload")];
-  if (app.keycloak_realm !== "internal" || app.app_key !== "internal") {
+  if (hasDirectusHost || app.keycloak_realm !== "internal" || app.app_key !== "internal") {
     return [
       shared("build"),
       ...(channel === "preview"
@@ -95,11 +99,25 @@ function capabilities(app: App, channel: Channel): string | undefined {
   return JSON.stringify({ version: 1, app: app.app_key, channel, ...values });
 }
 
+function registeredHostname(app: App, channel: Channel): string | undefined {
+  const host = channel === "preview" ? app.preview_hostname : app.production_hostname;
+  if (typeof host !== "string" || host.length > 253 || host.trim() !== host) return undefined;
+  const labels = host.split(".");
+  return labels.length >= 2 && labels.every(label => label.length <= 63 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(label))
+    ? host : undefined;
+}
+
+function usesDirectusHost(profile: Record<string, unknown>, store: Store): boolean {
+  return store === "ios" && record(profile.ios).app_host_source === "directus";
+}
+
 function targetInProfile(profile: Record<string, unknown>, app: App, channel: Channel, store: Store): boolean {
   if (!Object.keys(record(profile[store])).length) return false;
+  const registeredHost = registeredHostname(app, channel);
+  if (!registeredHost) return false;
+  if (usesDirectusHost(profile, store)) return true;
   const host = record(profile[store]).app_host ?? record(profile.flutter).app_host;
-  const registeredHost = channel === "preview" ? app.preview_hostname : app.production_hostname;
-  return typeof registeredHost === "string" && registeredHost.length > 0 && host === registeredHost;
+  return host === registeredHost;
 }
 
 type NativeRun = WorkflowRun & { mode: Mode };
