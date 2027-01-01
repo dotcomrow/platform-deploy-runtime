@@ -795,6 +795,19 @@ async function getActiveOperationForApp(appId: string): Promise<PlatformOperatio
   return response.data?.find((operation) => operation.status === "queued" || operation.status === "running") ?? null;
 }
 
+async function isLatestOperationForApp(appId: string, operationId: string): Promise<boolean> {
+  const response = await directusJson<DirectusListResponse<Pick<PlatformOperation, "id">>>(
+    `/items/platform_app_operations${queryString({
+      fields: "id",
+      "filter[app_id][_eq]": appId,
+      sort: "-date_created,-id",
+      limit: 1,
+      _cb: randomUUID(),
+    })}`
+  );
+  return response.data?.[0]?.id === operationId;
+}
+
 async function listActiveOperations(): Promise<PlatformOperation[]> {
   const response = await directusJson<DirectusListResponse<PlatformOperation>>(
     `/items/platform_app_operations${queryString({
@@ -825,6 +838,16 @@ async function withAppQueueLock<T>(appId: string, callback: () => Promise<T>): P
       queueOperationLocks.delete(appId);
     }
   }
+}
+
+async function withOperationQueueLock<T>(
+  operation: PlatformOperation,
+  callback: (current: PlatformOperation) => Promise<T>,
+): Promise<T> {
+  const appId = appIdFromOperation(operation);
+  return appId
+    ? withAppQueueLock(appId, async () => callback(await getOperation(operation.id)))
+    : callback(operation);
 }
 
 async function updateOperation(operationId: string, patch: JsonRecord): Promise<void> {
@@ -1449,7 +1472,7 @@ async function upsertOperationStep(
 }
 
 async function applyFinishCallback(operation: PlatformOperation, body: JsonRecord): Promise<JsonRecord> {
-  const appId = asString(body.app_id) || appIdFromOperation(operation);
+  const appId = appIdFromOperation(operation) || asString(body.app_id);
   const operationType = operationTypeFromBody(body, operation.operation_type);
   const terminalStatus = terminalStatusFromFinishCallback(operation, body);
   const succeeded = terminalStatus === "succeeded";
@@ -1497,7 +1520,9 @@ async function applyFinishCallback(operation: PlatformOperation, body: JsonRecor
     log_excerpt: asString(body.log_excerpt) || null,
     finished_at: finishedAt
   });
-  if (appId) {
+  // A canceled run can send a final callback after its replacement starts.
+  // Keep its operation history without changing the app's current badge.
+  if (appId && await isLatestOperationForApp(appId, operation.id)) {
     await updateApp(appId, {
       deployment_status: deploymentStatus,
       last_deployed_at: succeeded && deploymentStatus === "deployed" ? finishedAt : undefined,
@@ -1583,17 +1608,20 @@ async function reconcileStaleOperations(): Promise<void> {
         : "No deployment step was recorded.";
       const errorMessage = `Operation automatically failed after ${STALE_OPERATION_TIMEOUT_SECONDS} seconds without progress. ${detail} Review this error before starting a new operation.`;
       console.error(`[platform-deploy-service] reconciling stale operation ${operation.id}: ${errorMessage}`);
-      await applyFinishCallback(operation, {
-        app_id: appIdFromOperation(operation),
-        status: "failed",
-        error_message: errorMessage,
-        result_json: {
-          reconciled_by: "platform-deploy-service-stale-operation-watchdog",
-          reconciled_at: new Date(now).toISOString(),
-          last_activity_at: new Date(lastActivity).toISOString(),
-          last_step: lastStep?.step_key ?? null,
-          last_step_status: lastStep?.status ?? null
-        }
+      await withOperationQueueLock(operation, async (current) => {
+        if (!operationActive(current)) return;
+        await applyFinishCallback(current, {
+          app_id: appIdFromOperation(current),
+          status: "failed",
+          error_message: errorMessage,
+          result_json: {
+            reconciled_by: "platform-deploy-service-stale-operation-watchdog",
+            reconciled_at: new Date(now).toISOString(),
+            last_activity_at: new Date(lastActivity).toISOString(),
+            last_step: lastStep?.step_key ?? null,
+            last_step_status: lastStep?.status ?? null
+          }
+        });
       });
     }
   } catch (error) {
@@ -3181,30 +3209,32 @@ app.post("/internal/secrets/platform-deploy", async (req, res, next) => {
 app.post("/internal/operations/:id/start", async (req, res, next) => {
   try {
     const operation = await enforceInternalOrOperationAuth(req, req.params.id);
-    requireActiveOperation(operation, "start");
     const body = unwrapActionBody(req.body);
-    const appId = asString(body.app_id) || appIdFromOperation(operation);
-    const operationType = operationTypeFromBody(body, operation.operation_type);
-    const sequence = asString(operation.result_json?.sequence, operationSequence(operationType));
-    await updateOperation(req.params.id, {
-      status: "running",
-      started_at: new Date().toISOString()
-    });
-    await upsertOperationStep(operation, "orchestration", {
-      status: "running",
-      app_id: appId,
-      message: "NiFi deployment orchestration started.",
-      result_json: {
-        operation_type: operationType,
-        sequence
+    await withOperationQueueLock(operation, async (current) => {
+      requireActiveOperation(current, "start");
+      const appId = appIdFromOperation(current) || asString(body.app_id);
+      const operationType = operationTypeFromBody(body, current.operation_type);
+      const sequence = asString(current.result_json?.sequence, operationSequence(operationType));
+      await updateOperation(req.params.id, {
+        status: "running",
+        started_at: new Date().toISOString()
+      });
+      await upsertOperationStep(current, "orchestration", {
+        status: "running",
+        app_id: appId,
+        message: "NiFi deployment orchestration started.",
+        result_json: {
+          operation_type: operationType,
+          sequence
+        }
+      });
+      if (appId && await isLatestOperationForApp(appId, current.id)) {
+        await updateApp(appId, {
+          deployment_status: sequence === "destroy" ? "destroying" : "deploying",
+          last_error: null
+        });
       }
     });
-    if (appId) {
-      await updateApp(appId, {
-        deployment_status: sequence === "destroy" ? "destroying" : "deploying",
-        last_error: null
-      });
-    }
     res.status(200).json({ ok: true });
   } catch (error) {
     next(error);
@@ -3300,10 +3330,7 @@ app.post("/internal/operations/:id/cancel", async (req, res, next) => {
     await enforceInternalAuth(req);
     const body = unwrapActionBody(req.body);
     const initialOperation = await getOperation(req.params.id);
-    const appId = appIdFromOperation(initialOperation);
-    const result = appId
-      ? await withAppQueueLock(appId, async () => cancelOperation(await getOperation(req.params.id), body))
-      : await cancelOperation(initialOperation, body);
+    const result = await withOperationQueueLock(initialOperation, (current) => cancelOperation(current, body));
     res.status(200).json(result);
   } catch (error) {
     next(error);
@@ -3314,11 +3341,13 @@ app.post("/internal/operations/:id/finish", async (req, res, next) => {
   try {
     const operation = await enforceInternalOrOperationAuth(req, req.params.id);
     const body = unwrapActionBody(req.body);
-    const result = await applyFinishCallback(operation, body);
+    const result = await withOperationQueueLock(operation, async (current) => ({
+      reconciled: !operationActive(current),
+      ...await applyFinishCallback(current, body),
+    }));
     res.status(200).json({
       ok: true,
       operation_id: operation.id,
-      reconciled: !operationActive(operation),
       ...result
     });
   } catch (error) {
